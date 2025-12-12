@@ -1,0 +1,426 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudGuard Client Onboarding - Creates IAM role and posts completion callback
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: CloudGuard Configuration
+        Parameters:
+          - Token
+          - ClientName
+          - CallbackUrl
+          - CallbackSecret
+          - CloudGuardAccountId
+    ParameterLabels:
+      Token:
+        default: Onboarding Token (Auto-filled)
+      ClientName:
+        default: Your Company Name (Auto-filled)
+      CallbackUrl:
+        default: Callback URL (Auto-filled)
+      CallbackSecret:
+        default: Callback Secret (Auto-filled)
+
+Parameters:
+  CloudGuardAccountId:
+    Type: String
+    Description: CloudGuard AWS Account ID (where CloudGuard service runs)
+    Default: '123456789012'
+    AllowedPattern: '\d{12}'
+    ConstraintDescription: Must be a 12-digit AWS account ID
+  
+  ClientName:
+    Type: String
+    Description: Client name for tagging
+    MinLength: 2
+    MaxLength: 64
+    AllowedPattern: '[a-zA-Z0-9\-_ ]+'
+    ConstraintDescription: Must contain only alphanumeric characters, hyphens, underscores, and spaces
+  
+  Token:
+    Type: String
+    Description: One-time onboarding token provided in the magic link
+    MinLength: 64
+    MaxLength: 64
+    AllowedPattern: '[a-f0-9]{64}'
+    ConstraintDescription: Must be a 64-character hexadecimal token
+    NoEcho: true
+  
+  CallbackUrl:
+    Type: String
+    Description: CloudGuard onboarding callback URL
+    AllowedPattern: 'https?://[a-zA-Z0-9\-\.]+[^/]*/api/clients/onboarding/callback'
+    ConstraintDescription: Must be a valid HTTPS callback URL
+  
+  CallbackSecret:
+    Type: String
+    Description: Callback authentication secret
+    Default: ''
+    NoEcho: true
+
+Conditions:
+  HasCallbackSecret: !Not [!Equals [!Ref CallbackSecret, '']]
+
+Resources:
+  # IAM Role for CloudGuard to assume
+  CloudGuardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: 'CloudGuard-${ClientName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS:
+                Fn::Sub: 'arn:aws:iam::${CloudGuardAccountId}:root'
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'sts:ExternalId':
+                  Fn::Sub: '${ClientName}-${AWS::AccountId}'
+      ManagedPolicyArns:
+        # Built-in policies for common tasks
+        - 'arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPowerUser'  # ECR access
+        - 'arn:aws:iam::aws:policy/AmazonECS_FullAccess'               # ECS Fargate
+      Policies:
+        - PolicyName: CloudGuardPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # CloudWatch Logs
+              - Effect: Allow
+                Action:
+                  - 'logs:CreateLogGroup'
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                  - 'logs:DescribeLogGroups'
+                  - 'logs:DescribeLogStreams'
+                  - 'logs:GetLogEvents'
+                Resource:
+                  Fn::Sub: 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/cloudguard/*'
+              
+              # CloudTrail for audit logging
+              - Effect: Allow
+                Action:
+                  - 'cloudtrail:LookupEvents'
+                Resource: '*'
+              
+              # Cost Explorer (read-only)
+              - Effect: Allow
+                Action:
+                  - 'ce:GetCostAndUsage'
+                  - 'ce:GetCostForecast'
+                Resource: '*'
+              
+              # Lambda (if deploying serverless)
+              - Effect: Allow
+                Action:
+                  - 'lambda:CreateFunction'
+                  - 'lambda:UpdateFunctionCode'
+                  - 'lambda:GetFunction'
+                  - 'lambda:DeleteFunction'
+                  - 'lambda:CreateEventSourceMapping'
+                  - 'lambda:UpdateEventSourceMapping'
+                  - 'lambda:DeleteEventSourceMapping'
+                  - 'lambda:PublishLayerVersion'
+                  - 'lambda:DeleteLayerVersion'
+                Resource:
+                  Fn::Sub: 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:cloudguard-*'
+              
+              # RDS (read-only for monitoring)
+              - Effect: Allow
+                Action:
+                  - 'rds:DescribeDBInstances'
+                  - 'rds:DescribeDBClusters'
+                  - 'rds-db:connect'
+                Resource: '*'
+              
+              # SNS for notifications (limited)
+              - Effect: Allow
+                Action:
+                  - 'sns:Publish'
+                Resource:
+                  Fn::Sub: 'arn:aws:sns:${AWS::Region}:${AWS::AccountId}:cloudguard-*'
+              
+              # Budget Alerts
+              - Effect: Allow
+                Action:
+                  - 'budgets:ViewBudget'
+                  - 'budgets:ModifyBudget'
+                Resource:
+                  Fn::Sub: 'arn:aws:budgets::${AWS::AccountId}:budget/cloudguard-*'
+
+  # CloudTrail for audit logging
+  CloudGuardTrail:
+    Type: AWS::CloudTrail::Trail
+    Properties:
+      TrailName:
+        Fn::Sub: 'cloudguard-${ClientName}'
+      S3BucketName:
+        Ref: CloudTrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+          DataResources:
+            - Type: AWS::S3::Object
+              Values: ['arn:aws:s3:::*/*']
+
+  CloudTrailBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: 'cloudguard-cloudtrail-${ClientName}-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90  # Keep 90 days of logs
+            NoncurrentVersionExpirationInDays: 30
+
+  CloudTrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Ref: CloudTrailBucket
+      PolicyText:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: 's3:GetBucketAcl'
+            Resource:
+              Fn::GetAtt: [CloudTrailBucket, Arn]
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: 's3:PutObject'
+            Resource:
+              Fn::Sub: '${CloudTrailBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+
+  # Budget Alerts
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName:
+          Fn::Sub: 'CloudGuard-${ClientName}-Monthly'
+        BudgetLimit:
+          Amount: 500  # Default $500/month, user can override
+          Unit: USD
+        TimeUnit: MONTHLY
+        BudgetType: COST
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address:
+                Fn::Sub: '${ClientName}@example.com'  # Replace with actual email
+
+Outputs:
+  CloudGuardRoleArn:
+    Description: ARN of the role CloudGuard can assume
+    Value:
+      Fn::GetAtt: [CloudGuardRole, Arn]
+    Export:
+      Name:
+        Fn::Sub: 'cloudguard-role-arn-${ClientName}'
+  
+  ExternalId:
+    Description: External ID for assume role (prevents confused deputy problem)
+    Value:
+      Fn::Sub: '${ClientName}-${AWS::AccountId}'
+
+  # ===== Lambda + Custom Resource for callback =====
+  CallbackLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: 'CloudGuard-Callback-${ClientName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: LambdaBasicExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'logs:CreateLogGroup'
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - 'sts:GetCallerIdentity'
+                Resource: '*'
+
+  CallbackLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: 'cloudguard-onboarding-callback-${ClientName}'
+      Role:
+        Fn::GetAtt: [CallbackLambdaRole, Arn]
+      Handler: index.handler
+      Runtime: nodejs18.x
+      Timeout: 30
+      Environment:
+        Variables:
+          CALLBACK_URL:
+            Ref: CallbackUrl
+          CALLBACK_SECRET:
+            Ref: CallbackSecret
+          TOKEN:
+            Ref: Token
+          ROLE_ARN:
+            Fn::GetAtt: [CloudGuardRole, Arn]
+      Code:
+        ZipFile: |
+          const https = require('https');
+          const url = require('url');
+          const AWS = require('aws-sdk');
+          const sts = new AWS.STS();
+
+          async function postJson(targetUrl, headers, bodyObj) {
+            return new Promise((resolve, reject) => {
+              const data = JSON.stringify(bodyObj);
+              const parsed = url.parse(targetUrl);
+              const options = {
+                hostname: parsed.hostname,
+                path: parsed.path,
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(data),
+                  ...headers,
+                },
+              };
+              const req = https.request(options, (res) => {
+                let buf = '';
+                res.on('data', (d) => (buf += d));
+                res.on('end', () => {
+                  if (res.statusCode >= 200 && res.statusCode < 300) {
+                    resolve(buf);
+                  } else {
+                    reject(new Error(`HTTP ${res.statusCode}: ${buf}`));
+                  }
+                });
+              });
+              req.on('error', reject);
+              req.write(data);
+              req.end();
+            });
+          }
+
+          function sendCfnResponse(event, context, status, data) {
+            const responseBody = JSON.stringify({
+              Status: status,
+              Reason: `See CloudWatch Logs for details: ${context.logStreamName}`,
+              PhysicalResourceId: context.logStreamName,
+              StackId: event.StackId,
+              RequestId: event.RequestId,
+              LogicalResourceId: event.LogicalResourceId,
+              Data: data || {},
+            });
+
+            const parsed = url.parse(event.ResponseURL);
+            const options = {
+              hostname: parsed.hostname,
+              path: parsed.path,
+              method: 'PUT',
+              headers: {
+                'content-type': '',
+                'content-length': Buffer.byteLength(responseBody),
+              },
+            };
+
+            return new Promise((resolve, reject) => {
+              const req = https.request(options, (res) => {
+                resolve();
+              });
+              req.on('error', reject);
+              req.write(responseBody);
+              req.end();
+            });
+          }
+
+          exports.handler = async function(event, context) {
+            console.log('Event:', JSON.stringify(event));
+            
+            // Only execute on Create, skip Update/Delete
+            if (event.RequestType === 'Delete' || event.RequestType === 'Update') {
+              await sendCfnResponse(event, context, 'SUCCESS');
+              return;
+            }
+
+            try {
+              const account = await sts.getCallerIdentity({}).promise();
+              const awsAccountId = account.Account;
+              const token = process.env.TOKEN;
+              const roleArn = process.env.ROLE_ARN;
+              const callbackUrl = process.env.CALLBACK_URL;
+              const callbackSecret = process.env.CALLBACK_SECRET;
+
+              // Validate required env vars
+              if (!token || token.length !== 64) {
+                throw new Error('Invalid token format');
+              }
+              if (!callbackUrl || !callbackUrl.startsWith('http')) {
+                throw new Error('Invalid callback URL');
+              }
+              if (!roleArn || !roleArn.includes(':role/')) {
+                throw new Error('Invalid role ARN');
+              }
+
+              // Prepare headers
+              const headers = {
+                'User-Agent': 'CloudGuard-CFN-Callback/1.0',
+                'X-CloudGuard-Stack-Id': event.StackId,
+              };
+              if (callbackSecret) {
+                headers['x-cloudguard-signature'] = callbackSecret;
+              }
+
+              console.log('Posting callback to CloudGuard...');
+              await postJson(callbackUrl, headers, { token, awsAccountId, roleArn });
+              console.log('Callback successful');
+              
+              await sendCfnResponse(event, context, 'SUCCESS', { awsAccountId });
+            } catch (err) {
+              console.error('Callback failed:', err);
+              await sendCfnResponse(event, context, 'FAILED', { error: String(err) });
+            }
+          };
+
+  OnboardingCallback:
+    Type: Custom::CloudGuardCallback
+    Properties:
+      ServiceToken:
+        Fn::GetAtt: [CallbackLambda, Arn]
